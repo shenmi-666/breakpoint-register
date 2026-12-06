@@ -1,2 +1,100 @@
-# breakpoint-register
-For GameGuardian, use ARM64 assembly in Lua to intercept the execution flow and run your shellcode, so that the program itself outputs all registers at the current PC: X0–X31, S0–S31, D0–D31.
+# gg-arm64-regdump
+
+GameGuardian Lua 脚本，在指定函数入口装一段 ARM64 跳板，把进入函数那一刻的完整寄存器状态抓下来。
+
+不用 Frida、不用 ptrace，纯 GG 内存读写。
+
+## 抓什么
+
+```
+X0  - X30     通用寄存器（31 个）
+SP            栈指针
+S0  - S31     单精度浮点（低 32 位）
+D0  - D31     双精度
+```
+
+共 96 项，全部以 GG 保存列表条目的形式落地，可以逐条查看、也可以带名字导出。
+
+## 实现
+
+### 分配执行页
+
+```lua
+local page = gg.allocatePage(gg.PROT_READ | gg.PROT_WRITE | gg.PROT_EXEC)
+```
+
+`gg.allocatePage` 返回的页默认没有执行权限，必须显式带 `PROT_EXEC`，否则跳过去直接 SIGSEGV。
+
+### 第一段跳板：装在目标函数入口
+
+把入口前 16 字节替换成：
+
+```asm
+adrp x9, <保存页>
+add  x9, x9, :lo12:<保存页>
+br   x9
+```
+
+这一段是**手算机器码**，不是汇编器输出。原因是 GG 对整数写值和汇编字符串写值走两条不同路径，两段跳板各用一种：
+
+- 入口段用整数。`adrp` / `add` 的编码要把目标地址拆成 `immhi` / `immlo` 再拼进去：
+
+```lua
+hh1 = mkmm << 48 >> 48          -- 低 16 位
+gg2 = mkmm << 32 >> 48          -- 中间位
+oo3 = mkmm >> 32                -- 高位
+{ value = -763363296 + hh1 * 32 - 32 + 9, ... }        -- ADRP
+{ value = -226492416 + 2097152 + gg2 * 32 + 9, ... }   -- ADD
+```
+
+- 保存段用汇编字符串。`"~A8 STR X0, [X9,#0x8]"`，`~A8` 是 GG 的 ARM64 编码前缀。
+
+### 第二段跳板：保存页里
+
+```asm
+STR X0,  [X9, #0x00]
+STR X1,  [X9, #0x08]
+...
+STR X30, [X9, #0xF0]
+MOV X10, SP
+STR X10, [X9, #0xF8]      ; SP 不能直接 STR，要先过一手通用寄存器
+STR S0,  [X9, #0x100]
+...
+STR D31, [X9, #0x2F8]
+BR  X9                     ; 跳回原函数
+```
+
+把 96 个寄存器全部写进保存页，然后跳回原来的执行流。
+
+### 还原跳板
+
+原始指令在动手前先读出来存在 `qa/qb/qc/qd` 四个变量里。保存页偏移 `+400` 处放还原段：
+
+```asm
+STR X0, [X9, #0x00]       ; 先把原指令要用到的寄存器写回
+...
+<原始 4 条指令>
+BR  X9
+```
+
+执行完这一跳，目标函数原样继续跑。
+
+## 用法
+
+1. 在 GG 里搜到目标函数地址，加入保存列表并勾选
+2. 运行脚本
+3. 弹出菜单选「获取所有寄存器」
+4. 切到保存列表，X0–D31 的当前值就在那 96 个条目里
+
+脚本常驻一个悬浮按钮，点一下出菜单。
+
+## 注意
+
+- 目标地址必须是**函数入口**。装到中间指令上的话，还原时原始指令对不上，必崩。
+- 带 `CONFIG_ARM64_BTI` 的内核上，间接跳转目标要有 `bti c` landing pad，否则被硬件拦下来。GG 分配的页上的代码是手写的，不受这个限制，但跳回原函数时要确保入口合法。
+- `gg.getValues` 单次请求不要超过几千项，超了 GG 会直接返回空。
+- 脚本里硬编码了 96 个偏移和名字，改寄存器顺序的话两边都要改。
+
+## 环境
+
+GameGuardian，arm64 Android 设备。
